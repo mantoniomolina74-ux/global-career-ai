@@ -368,6 +368,8 @@ export interface CareerOrchestratorInput {
 
   candidateSkills: string[];
 
+  candidateIndustries?: string[];
+
   candidateCertifications: string[];
 
   requiredSkills: string[];
@@ -468,7 +470,7 @@ export interface OrchestratorResult {
 
   recommendations: unknown;
 
-  decision: DecisionOutput;
+  decision: DecisionOutput | null;
 
   context: LearningWeights;
 

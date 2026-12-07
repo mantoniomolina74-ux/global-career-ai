@@ -88,7 +88,7 @@ function buildOpportunityPerformance(
   return {
 
     evaluatedOpportunities:
-      opportunities.length,
+      careerState.intelligence.matching?.totalEvaluated ?? 0,
 
     averageScore:
       opportunities.length > 0
@@ -129,8 +129,6 @@ function buildCareerSignals(
   const competency =
     careerState.intelligence.competency;
 
-  const knowledge =
-    careerState.intelligence.knowledge;
 
   const strengths =
     uniqueStrings([

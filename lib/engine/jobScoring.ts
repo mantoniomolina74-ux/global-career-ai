@@ -519,6 +519,15 @@ export function scoreJobs(
        * explicit job requirement and verified candidate data.
        */
 
+
+      const scoredSkills = skills.filter((skill) =>
+        scoredDirectConcepts.includes(skill)
+      );
+
+      const scoredIndustries = industries.filter((industry) =>
+        scoredDirectConcepts.includes(industry)
+      );
+
       return {
         ...job,
 
@@ -531,17 +540,17 @@ export function scoreJobs(
 
         match_reasons: buildMatchReasons(
           job,
-          normalizedCv
+          {
+            ...normalizedCv,
+            skills: scoredSkills,
+            industries: scoredIndustries,
+          }
         ),
 
         match_explanation: {
-          matched_skills: skills.filter((skill) =>
-            matchesConcept(text, skill)
-          ),
+          matched_skills: scoredSkills,
 
-          matched_industries: industries.filter((industry) =>
-            matchesConcept(text, industry)
-          ),
+          matched_industries: scoredIndustries,
 
           certifications: {
             whmis: job.requires_whmis,
@@ -550,6 +559,7 @@ export function scoreJobs(
           },
         },
       };
+
     })
     .sort(
       (a, b) =>

@@ -1,10 +1,10 @@
-﻿import { redirect } from "next/navigation";
+import { redirect } from "next/navigation";
 
 import { createSupabaseServerAuth } from "@/lib/supabase/server";
 import { getPremiumDashboardData } from "@/lib/dashboard/services/premiumATSService";
-import { getLearningDashboardInsight } from "@/lib/dashboard/services/learningDashboardService";
 import { initLearningEventConsumer } from "@/lib/engine/events/learningEventConsumer";
-import { getPremiumAccess } from "@/lib/billing/premiumAccess";
+import { hasPremiumAccess } from "@/lib/billing/premiumAccess";
+import Link from "next/link";
 
 export default async function PremiumDashboardPage({
   searchParams,
@@ -24,17 +24,13 @@ export default async function PremiumDashboardPage({
     redirect("/login");
   }
 
-  const { jobId, demo } = await searchParams;
+  const { jobId } = await searchParams;
 
-  const isDemo = demo === "true";
+const hasAccess = await hasPremiumAccess(user.id);
 
-  if (!isDemo) {
-    const premiumAccess = await getPremiumAccess(user.id);
-
-    if (!premiumAccess.hasAccess) {
-      redirect("/premium/demo");
-    }
-  }
+if (!hasAccess) {
+  redirect("/premium/demo");
+}
 
   initLearningEventConsumer();
 
@@ -849,6 +845,21 @@ export default async function PremiumDashboardPage({
                         <p className="mt-1 text-sm text-muted-foreground">
                           {intelligence.company}
                         </p>
+
+                        <Link
+                          href={`/dashboard/premium?jobId=${encodeURIComponent(
+                            intelligence.id
+                          )}`}
+                          className="mt-3 inline-flex text-sm font-medium text-primary underline underline-offset-4 hover:opacity-80"
+                        >
+                          Analyze this opportunity
+                        </Link>
+
+                        {jobId === intelligence.id && (
+                          <p className="mt-2 text-sm font-medium text-green-600">
+                            Selected for ATS analysis
+                          </p>
+                        )}
                       </div>
 
                       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">

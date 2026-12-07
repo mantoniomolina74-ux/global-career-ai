@@ -53,7 +53,8 @@ import {
 } from "@/lib/engine/adapters/intelligence/applicationStateAdapter";
 
 export function buildCareerState(
-  result: OrchestratorResult
+  result: OrchestratorResult,
+  knowledgeAnalysis?: ReturnType<typeof analyzeKnowledgeProfile>
 ): CareerState {
 
   const competencyProfile =
@@ -63,12 +64,16 @@ export function buildCareerState(
         )
       : undefined;
 
-  const knowledgeProfile =
-    result.profile?.professionalText
+  const resolvedKnowledgeAnalysis =
+    knowledgeAnalysis ??
+    (result.profile?.professionalText
       ? analyzeKnowledgeProfile(
           result.profile.professionalText
-        ).profile
-      : undefined;
+        )
+      : undefined);
+
+  const knowledgeProfile =
+    resolvedKnowledgeAnalysis?.profile;
 
   const atsState =
     buildATSState(

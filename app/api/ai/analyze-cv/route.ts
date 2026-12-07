@@ -6,7 +6,7 @@ import {
 import { supabaseServer } from "@/lib/supabase-server";
 import { resolveRuntimeTenant } from "@/lib/saas/runtimeTenant";
 import { createSupabaseServerAuth } from "@/lib/supabase/server";
-import { getPremiumAccess } from "@/lib/billing/premiumAccess";
+import { hasPremiumAccess } from "@/lib/billing/premiumAccess";
 
 export const runtime = "nodejs";
 
@@ -343,16 +343,16 @@ export async function POST(req: Request) {
       );
     }
 
-    const premiumAccess = await getPremiumAccess(user.id);
+    const hasAccess = await hasPremiumAccess(user.id);
 
-    if (!premiumAccess.hasAccess) {
+    if (!hasAccess) {
       return NextResponse.json(
         {
           success: false,
           error: "Premium access required",
-        },
-        { status: 403 }
-      );
+       },
+       { status: 403 }
+     );
     }
 
     const pathSegments = storagePath.split("/");

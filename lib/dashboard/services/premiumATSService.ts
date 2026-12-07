@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   ATSPremiumInsight,
   CareerHealthInsight,
   MarketReadinessInsight,
@@ -315,6 +315,7 @@ async function runPremiumCareerIntelligence(
     return {
       careerState: null,
       applicationsProcessed: 0,
+      knowledgeAnalysis: undefined,
     };
 
   }
@@ -322,6 +323,11 @@ async function runPremiumCareerIntelligence(
   const candidateSkills =
     normalizeStringArray(
       cv.skills
+    );
+
+  const candidateIndustries =
+    normalizeStringArray(
+      cv.industries
     );
 
   const cvStrengthScore =
@@ -336,16 +342,7 @@ async function runPremiumCareerIntelligence(
       cvStrengthScore
     );
 
-  if (applications.length === 0) {
-
-    return {
-      careerState: null,
-      applicationsProcessed: 0,
-    };
-
-  }
-
-      let professionalText = "";
+  let professionalText = "";
 
   if (cv.storage_path) {
     professionalText =
@@ -354,6 +351,8 @@ async function runPremiumCareerIntelligence(
         cv.storage_path
       );
   }
+
+
   const candidateCertifications =
     await getActiveCandidateCertificationNames(
       userId
@@ -376,6 +375,8 @@ async function runPremiumCareerIntelligence(
 
       candidateSkills,
 
+      candidateIndustries,
+
       candidateCertifications,
 
       requiredSkills: [],
@@ -393,9 +394,15 @@ async function runPremiumCareerIntelligence(
       orchestratorInput
     );
 
+  const knowledgeAnalysis =
+    professionalText
+      ? analyzeKnowledgeProfile(professionalText)
+      : undefined;
+
   const careerState =
     buildCareerState(
-      orchestratorResult
+      orchestratorResult,
+      knowledgeAnalysis
     );
       const learningInsight =
   await getLearningDashboardInsight({
@@ -408,9 +415,9 @@ careerState.intelligence.learning =
 
   return {
     careerState,
-    applicationsProcessed:
-      applications.length,
+    applicationsProcessed: applications.length,
     professionalText,
+    knowledgeAnalysis,
   };
 
 }
@@ -485,10 +492,12 @@ function calculateProfileReadiness(
       100
     );
 
+  const careerLevel =
+    state.profileIntelligence.careerLevel.trim();
+
   const hasProfessionalProfile =
-    Boolean(
-      state.profileIntelligence.careerLevel
-    );
+    Boolean(careerLevel) &&
+    careerLevel.toUpperCase() !== "UNKNOWN";
 
   const profileCompleteness =
     hasProfessionalProfile
@@ -570,12 +579,8 @@ function buildMarketReadinessInsight(
 
 
 function buildPremiumKnowledgeInsight(
-  professionalText: string
+  result: ReturnType<typeof analyzeKnowledgeProfile>
 ): PremiumKnowledgeInsight {
-
-  const result = analyzeKnowledgeProfile(
-    professionalText
-  );
 
   const score =
     result.profile.averageScore * 100;
@@ -667,17 +672,15 @@ export async function getPremiumDashboardData(
   const {
     careerState,
     applicationsProcessed,
-    professionalText,
+    knowledgeAnalysis,
   } =
     await runPremiumCareerIntelligence(
       userId
     );
 
   const knowledge =
-    professionalText
-      ? buildPremiumKnowledgeInsight(
-          professionalText
-        )
+    knowledgeAnalysis
+      ? buildPremiumKnowledgeInsight(knowledgeAnalysis)
       : undefined;
 
   const atsState =

@@ -1,3 +1,4 @@
+
 /**
  * ============================================================
  * Global Career AI
@@ -94,6 +95,13 @@ export interface MatchingState {
    * opportunities evaluated by the Matching Engine.
    */
   score: number;
+
+
+  /**
+   * Total number of real opportunities evaluated
+   * by the Matching Engine before selecting top matches.
+   */
+  totalEvaluated: number;
 
 
   /**

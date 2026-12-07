@@ -1,3 +1,4 @@
+
 /**
  * ============================================================
  * Global Career AI
@@ -41,6 +42,8 @@ export function buildMatchingState(
   if (results.length === 0) {
     return {
       score: 0,
+
+      totalEvaluated: 0,
 
       strengths: [],
 
@@ -98,20 +101,6 @@ export function buildMatchingState(
     );
 
 
-  /**
-   * ============================================================
-   * CONFIDENCE
-   * ============================================================
-   *
-   * Confidence reflects the amount of real matching data
-   * available to evaluate the candidate.
-   */
-
-  const confidence =
-    Math.min(
-      results.length / 10,
-      1
-    );
 
 
   /**
@@ -305,6 +294,8 @@ export function buildMatchingState(
   return {
 
     score,
+
+    totalEvaluated: results.length,
 
     strengths,
 

@@ -34,7 +34,7 @@ import { emitLearning } from "@/lib/engine/learning/learningEventBus";
 /**
  * ============================================================
  * Global Career AI
- * Career Orchestrator V7 â€” HARDENED (8C.14)
+ * Career Orchestrator V7 — HARDENED (8C.14)
  * ============================================================
  */
 
@@ -48,7 +48,7 @@ export async function runCareerOrchestratorV7(
 
   /**
    * ============================================================
-   * STEP 0 â€” LEARNING CONTEXT
+   * STEP 0 — LEARNING CONTEXT
    * ============================================================
    */
 
@@ -56,7 +56,7 @@ export async function runCareerOrchestratorV7(
 
   /**
    * ============================================================
-   * STEP 1 â€” ATS ENRICHMENT
+   * STEP 1 — ATS ENRICHMENT
    * ============================================================
    */
 
@@ -152,7 +152,7 @@ export async function runCareerOrchestratorV7(
 
   /**
    * ============================================================
-   * STEP 2 â€” MATCHING INTELLIGENCE
+   * STEP 2 — MATCHING INTELLIGENCE
    * ============================================================
    */
 
@@ -164,9 +164,7 @@ export async function runCareerOrchestratorV7(
           input.candidateSkills || [],
 
         industries:
-          input.industry
-            ? [input.industry]
-            : [],
+          input.candidateIndustries || [],
 
         candidateCertifications:
           input.candidateCertifications || [],
@@ -226,7 +224,7 @@ export async function runCareerOrchestratorV7(
 
   /**
    * ============================================================
-   * STEP 3 â€” SCORING
+   * STEP 3 — SCORING
    * ============================================================
    */
 
@@ -239,7 +237,7 @@ export async function runCareerOrchestratorV7(
 
   /**
    * ============================================================
-   * STEP 4 â€” RANKING
+   * STEP 4 — RANKING
    * ============================================================
    */
 
@@ -275,7 +273,7 @@ export async function runCareerOrchestratorV7(
 
   /**
    * ============================================================
-   * STEP 5 â€” DECISION
+   * STEP 5 — DECISION
    * ============================================================
    */
 
@@ -397,7 +395,7 @@ export async function runCareerOrchestratorV7(
         systemConfidence,
     },
     decision:
-      decisions[0],
+      decisions[0] ?? null,
 
 
     context: weights,

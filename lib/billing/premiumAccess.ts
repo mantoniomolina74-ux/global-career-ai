@@ -6,20 +6,21 @@ import { supabaseServer } from "@/lib/supabase-server";
  * Premium Subscription Access
  * ============================================================
  *
- * APERTURA: 28/09/2026
- *
  * Purpose:
- * Centralize persisted Premium access validation.
+ * Centralize persisted Premium access validation and
+ * development-only controlled test access.
  *
- * Rules:
- * - Access requires a real premium_subscriptions row.
- * - user_id must match the authenticated user.
- * - status must indicate an active subscription.
- * - current_period_end must exist and not be expired.
- * - No Premium access is granted when no subscription exists.
+ * Commercial access still requires:
+ * - A real premium_subscriptions row.
+ * - Matching authenticated user_id.
+ * - Active subscription status.
+ * - Valid, non-expired current_period_end.
  *
- * This service does NOT create subscriptions.
- * Activation/billing will be connected separately.
+ * Test access:
+ * - Development environment only.
+ * - Requires PREMIUM_TEST_ACCESS=true.
+ * - Never creates or modifies subscriptions.
+ * - Never grants access in production.
  *
  * ============================================================
  */
@@ -38,6 +39,13 @@ export type PremiumAccessResult = {
 };
 
 const ACTIVE_STATUS = "active";
+
+export function isPremiumTestAccessEnabled(): boolean {
+  return (
+    process.env.NODE_ENV === "development" &&
+    process.env.PREMIUM_TEST_ACCESS === "true"
+  );
+}
 
 export async function getPremiumAccess(
   userId: string
@@ -89,14 +97,36 @@ export async function getPremiumAccess(
   };
 }
 
+export async function hasPremiumAccess(
+  userId: string
+): Promise<boolean> {
+  if (!userId.trim()) {
+    return false;
+  }
+
+  const subscriptionAccess = await getPremiumAccess(userId);
+
+  return (
+    subscriptionAccess.hasAccess ||
+    isPremiumTestAccessEnabled()
+  );
+}
+
 export async function requirePremiumAccess(
   userId: string
 ): Promise<PremiumAccessResult> {
   const access = await getPremiumAccess(userId);
 
-  if (!access.hasAccess) {
-    throw new Error("Premium access required");
+  if (access.hasAccess) {
+    return access;
   }
 
-  return access;
+  if (userId.trim() && isPremiumTestAccessEnabled()) {
+    return {
+      hasAccess: true,
+      status: "test",
+    };
+  }
+
+  throw new Error("Premium access required");
 }
