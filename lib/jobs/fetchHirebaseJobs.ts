@@ -1,4 +1,5 @@
-
+﻿
+import { randomUUID } from "node:crypto";
 import { supabaseServer } from "@/lib/supabase-server";
 
 type HirebaseLocation = {
@@ -47,6 +48,8 @@ type FormattedJob = {
 
 type ExistingJob = {
   external_id: string;
+  is_active: boolean;
+  expired_at: string | null;
 };
 
 type HirebaseSyncState = {
@@ -56,6 +59,11 @@ type HirebaseSyncState = {
   jobs_consumed: number;
   last_posted_at: string | null;
   last_successful_sync_at: string | null;
+};
+
+type HirebaseQuotaReservation = {
+  reservationId: string;
+  reserved: number;
 };
 
 class HirebaseQuotaExceededError extends Error {
@@ -69,35 +77,16 @@ const HIREBASE_API_URL =
   "https://api.hirebase.org/v2/jobs/search";
 
 const HIREBASE_SOURCE = "hirebase";
-
 const MONTHLY_QUOTA = 500;
-
 const PAGE_SIZE = 100;
-
-/*
- * Hirebase Search incremental synchronization.
- *
- * Page numbers are execution state only.
- * last_posted_at is the persistent checkpoint.
- */
 const MAX_PAGES_PER_SYNC = 5;
-
-/*
- * Small overlap protects the checkpoint against inclusive/exclusive
- * posted_after behavior and multiple jobs sharing the same timestamp.
- *
- * Duplicate results are harmless because jobs.external_id is unique
- * per source.
- */
 const CHECKPOINT_OVERLAP_SECONDS = 1;
 
 function getCurrentPeriodStart(date: Date): string {
   const year = date.getUTCFullYear();
   const month = date.getUTCMonth();
 
-  return new Date(
-    Date.UTC(year, month, 1)
-  )
+  return new Date(Date.UTC(year, month, 1))
     .toISOString()
     .slice(0, 10);
 }
@@ -204,8 +193,7 @@ function formatJob(
       null,
     url: job.application_link!,
     source: "hirebase",
-    category:
-      job.job_categories?.[0] ?? null,
+    category: job.job_categories?.[0] ?? null,
     tags: Array.isArray(job.job_categories)
       ? job.job_categories.join(", ")
       : null,
@@ -215,9 +203,7 @@ function formatJob(
       : null,
     last_seen_at: now,
     is_active: !job.expired,
-    expired_at: job.expired
-      ? now
-      : null,
+    expired_at: job.expired ? now : null,
   };
 }
 
@@ -238,7 +224,7 @@ async function persistHirebaseJobs(
     error: existingError,
   } = await supabaseServer
     .from("jobs")
-    .select("external_id")
+    .select("external_id, is_active, expired_at")
     .eq("source", HIREBASE_SOURCE)
     .in("external_id", externalIds);
 
@@ -248,29 +234,38 @@ async function persistHirebaseJobs(
     );
   }
 
-  const existingIds = new Set(
+  const existingById = new Map(
     ((existingRows ?? []) as ExistingJob[]).map(
-      (job) => job.external_id
+      (job) => [job.external_id, job]
     )
   );
 
   const newJobs = jobs.filter(
-    (job) => !existingIds.has(job.external_id)
+    (job) => !existingById.has(job.external_id)
   );
 
   const existingJobs = jobs.filter(
-    (job) => existingIds.has(job.external_id)
+    (job) => existingById.has(job.external_id)
   );
 
+  /*
+   * Ignore duplicate identities if another synchronization
+   * inserts the same external_id concurrently.
+   * Existing records are updated separately below.
+   */
   if (newJobs.length > 0) {
     const { error: insertError } =
       await supabaseServer
         .from("jobs")
-        .insert(
+        .upsert(
           newJobs.map((job) => ({
             ...job,
             first_seen_at: now,
-          }))
+          })),
+          {
+            onConflict: "source,external_id",
+            ignoreDuplicates: true,
+          }
         );
 
     if (insertError) {
@@ -281,6 +276,11 @@ async function persistHirebaseJobs(
   }
 
   for (const job of existingJobs) {
+    /*
+     * Ordinary Search synchronization updates descriptive
+     * information only. Lifecycle fields are deliberately
+     * excluded to prevent reactivation during concurrent updates.
+     */
     const { error: updateError } =
       await supabaseServer
         .from("jobs")
@@ -296,14 +296,9 @@ async function persistHirebaseJobs(
           industry: job.industry,
           posted_at: job.posted_at,
           last_seen_at: job.last_seen_at,
-          is_active: job.is_active,
-          expired_at: job.expired_at,
         })
         .eq("source", HIREBASE_SOURCE)
-        .eq(
-          "external_id",
-          job.external_id
-        );
+        .eq("external_id", job.external_id);
 
     if (updateError) {
       throw new Error(
@@ -318,8 +313,36 @@ async function persistHirebaseJobs(
 async function getOrCreateSyncState(
   periodStart: string
 ): Promise<HirebaseSyncState> {
+  /*
+   * Create the initial row without overwriting an existing
+   * monthly counter or checkpoint.
+   * Monthly rollover is handled atomically by the quota RPC.
+   */
+  const { error: createError } =
+    await supabaseServer
+      .from("hirebase_sync_state")
+      .upsert(
+        {
+          source: HIREBASE_SOURCE,
+          period_start: periodStart,
+          jobs_consumed: 0,
+          last_posted_at: null,
+          last_successful_sync_at: null,
+        },
+        {
+          onConflict: "source",
+          ignoreDuplicates: true,
+        }
+      );
+
+  if (createError) {
+    throw new Error(
+      `Error preparando estado de sincronización Hirebase: ${createError.message}`
+    );
+  }
+
   const {
-    data: existingState,
+    data: state,
     error: stateError,
   } = await supabaseServer
     .from("hirebase_sync_state")
@@ -327,94 +350,176 @@ async function getOrCreateSyncState(
       "id, source, period_start, jobs_consumed, last_posted_at, last_successful_sync_at"
     )
     .eq("source", HIREBASE_SOURCE)
-    .maybeSingle();
-
-  if (stateError) {
-    throw new Error(
-      `Error consultando estado de sincronización Hirebase: ${stateError.message}`
-    );
-  }
-
-  if (existingState) {
-    const state =
-      existingState as HirebaseSyncState;
-
-    if (state.period_start === periodStart) {
-      return state;
-    }
-
-    const {
-      data: resetState,
-      error: resetError,
-    } = await supabaseServer
-      .from("hirebase_sync_state")
-      .update({
-        period_start: periodStart,
-        jobs_consumed: 0,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", state.id)
-      .select(
-        "id, source, period_start, jobs_consumed, last_posted_at, last_successful_sync_at"
-      )
-      .single();
-
-    if (resetError || !resetState) {
-      throw new Error(
-        `Error reiniciando cuota mensual Hirebase: ${
-          resetError?.message ??
-          "estado no encontrado"
-        }`
-      );
-    }
-
-    return resetState as HirebaseSyncState;
-  }
-
-  const {
-    data: createdState,
-    error: createError,
-  } = await supabaseServer
-    .from("hirebase_sync_state")
-    .insert({
-      source: HIREBASE_SOURCE,
-      period_start: periodStart,
-      jobs_consumed: 0,
-      last_posted_at: null,
-      last_successful_sync_at: null,
-    })
-    .select(
-      "id, source, period_start, jobs_consumed, last_posted_at, last_successful_sync_at"
-    )
     .single();
 
-  if (createError || !createdState) {
+  if (stateError || !state) {
     throw new Error(
-      `Error creando estado de sincronización Hirebase: ${
-        createError?.message ??
-        "estado no creado"
+      `Error consultando estado de sincronización Hirebase: ${
+        stateError?.message ?? "estado no encontrado"
       }`
     );
   }
 
-  return createdState as HirebaseSyncState;
+  return state as HirebaseSyncState;
+}
+
+async function reserveHirebaseQuota(
+  periodStart: string,
+  requested: number
+): Promise<HirebaseQuotaReservation> {
+  const reservationId = randomUUID();
+
+  const { data, error } = await supabaseServer.rpc(
+    "reserve_hirebase_quota",
+    {
+      p_reservation_id: reservationId,
+      p_period_start: periodStart,
+      p_requested: requested,
+      p_monthly_limit: MONTHLY_QUOTA,
+    }
+  );
+
+  if (error) {
+    throw new Error(
+      `Error reservando cuota Hirebase: ${error.message}`
+    );
+  }
+
+  const reserved = Number(data);
+
+  if (
+    !Number.isInteger(reserved) ||
+    reserved < 0 ||
+    reserved > requested
+  ) {
+    throw new Error(
+      "La reserva de cuota Hirebase devolvió un valor inválido."
+    );
+  }
+
+  return {
+    reservationId,
+    reserved,
+  };
+}
+
+async function settleHirebaseQuota(
+  reservationId: string,
+  periodStart: string,
+  reserved: number,
+  actual: number
+): Promise<number> {
+  const { data, error } = await supabaseServer.rpc(
+    "settle_hirebase_quota",
+    {
+      p_reservation_id: reservationId,
+      p_period_start: periodStart,
+      p_reserved: reserved,
+      p_actual: actual,
+      p_monthly_limit: MONTHLY_QUOTA,
+    }
+  );
+
+  if (error) {
+    throw new Error(
+      `Error liquidando cuota Hirebase: ${error.message}`
+    );
+  }
+
+  const consumed = Number(data);
+
+  if (
+    !Number.isInteger(consumed) ||
+    consumed < 0 ||
+    consumed > MONTHLY_QUOTA
+  ) {
+    throw new Error(
+      "La liquidación de cuota Hirebase devolvió un valor inválido."
+    );
+  }
+
+  return consumed;
+}
+
+async function markHirebaseQuotaExhausted(
+  periodStart: string
+): Promise<number> {
+  const { data, error } = await supabaseServer.rpc(
+    "mark_hirebase_quota_exhausted",
+    {
+      p_period_start: periodStart,
+      p_monthly_limit: MONTHLY_QUOTA,
+    }
+  );
+
+  if (error) {
+    throw new Error(
+      `Error registrando agotamiento de cuota Hirebase: ${error.message}`
+    );
+  }
+
+  const consumed = Number(data);
+
+  if (
+    !Number.isInteger(consumed) ||
+    consumed < 0 ||
+    consumed > MONTHLY_QUOTA
+  ) {
+    throw new Error(
+      "El estado de cuota Hirebase devolvió un valor inválido."
+    );
+  }
+
+  return consumed;
+}
+
+async function getCurrentQuotaUsage(): Promise<number> {
+  const {
+    data: state,
+    error,
+  } = await supabaseServer
+    .from("hirebase_sync_state")
+    .select("jobs_consumed")
+    .eq("source", HIREBASE_SOURCE)
+    .single();
+
+  if (error || !state) {
+    throw new Error(
+      `Error consultando consumo de cuota Hirebase: ${
+        error?.message ?? "estado no encontrado"
+      }`
+    );
+  }
+
+  return state.jobs_consumed;
 }
 
 async function updateSyncState(
   stateId: string,
   values: {
-    jobs_consumed?: number;
     last_posted_at?: string | null;
     last_successful_sync_at?: string | null;
   }
 ): Promise<void> {
-  const { error } = await supabaseServer
+  let query = supabaseServer
     .from("hirebase_sync_state")
     .update({
       ...values,
       updated_at: new Date().toISOString(),
     })
     .eq("id", stateId);
+
+  /*
+   * A slower concurrent execution must not move the
+   * incremental checkpoint backwards.
+   */
+  if (values.last_posted_at) {
+    query = query.or(
+      `last_posted_at.is.null,last_posted_at.lt.${values.last_posted_at}`
+    );
+  }
+
+  const { error } = await query;
 
   if (error) {
     throw new Error(
@@ -431,9 +536,7 @@ function getSafeCheckpoint(
     .filter(
       (value): value is string =>
         typeof value === "string" &&
-        !Number.isNaN(
-          new Date(value).getTime()
-        )
+        !Number.isNaN(new Date(value).getTime())
     );
 
   if (postedDates.length === 0) {
@@ -456,16 +559,14 @@ function applyCheckpointOverlap(
     return null;
   }
 
-  const timestamp =
-    new Date(checkpoint).getTime();
+  const timestamp = new Date(checkpoint).getTime();
 
   if (Number.isNaN(timestamp)) {
     return null;
   }
 
   return new Date(
-    timestamp -
-      CHECKPOINT_OVERLAP_SECONDS * 1000
+    timestamp - CHECKPOINT_OVERLAP_SECONDS * 1000
   ).toISOString();
 }
 
@@ -480,102 +581,126 @@ export async function fetchHirebaseJobs() {
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const periodStart =
-    getCurrentPeriodStart(now);
+  const periodStart = getCurrentPeriodStart(now);
 
-  const state =
-    await getOrCreateSyncState(
-      periodStart
-    );
-
-  const remainingQuota =
-    Math.max(
-      MONTHLY_QUOTA -
-        state.jobs_consumed,
-      0
-    );
-
-  if (remainingQuota === 0) {
-    return {
-      fetched: 0,
-      stored: 0,
-      total_count: 0,
-      pages: 0,
-      max_pages: MAX_PAGES_PER_SYNC,
-      quota: {
-        monthly_limit:
-          MONTHLY_QUOTA,
-        consumed:
-          state.jobs_consumed,
-        remaining: 0,
-      },
-      incremental: {
-        checkpoint:
-          state.last_posted_at,
-        applied: Boolean(
-          state.last_posted_at
-        ),
-        completed: false,
-      },
-      message:
-        "Cuota mensual Hirebase agotada.",
-    };
-  }
+  const state = await getOrCreateSyncState(
+    periodStart
+  );
 
   let page = 1;
   let fetched = 0;
   let stored = 0;
   let totalCount = 0;
-
-  let latestPostedAt =
-    state.last_posted_at;
-
-  const maxResultsThisSync =
-    Math.min(
-      remainingQuota,
-      MAX_PAGES_PER_SYNC *
-        PAGE_SIZE
-    );
-
-  const postedAfter =
-    applyCheckpointOverlap(
-      state.last_posted_at
-    );
-
+  let quotaStopped = false;
+  let providerQuotaExhausted = false;
   let syncCompleted = false;
 
+  let latestPostedAt = state.last_posted_at;
+
+  const postedAfter = applyCheckpointOverlap(
+    state.last_posted_at
+  );
+
   try {
-    while (
-      page <= MAX_PAGES_PER_SYNC &&
-      fetched < maxResultsThisSync
-    ) {
-      const remainingForSync =
-        maxResultsThisSync -
-        fetched;
+    while (page <= MAX_PAGES_PER_SYNC) {
+      const requestedLimit = PAGE_SIZE;
 
-      const requestLimit =
-        Math.min(
-          PAGE_SIZE,
-          remainingForSync
-        );
+      /*
+       * Reserve quota atomically before each provider request.
+       */
+      const reservation = await reserveHirebaseQuota(
+        periodStart,
+        requestedLimit
+      );
 
-      const data =
-        await fetchHirebasePage(
+      const reserved = reservation.reserved;
+
+      if (reserved === 0) {
+        quotaStopped = true;
+        break;
+      }
+
+      let data: HirebaseResponse;
+
+      try {
+        data = await fetchHirebasePage(
           apiKey,
           page,
-          requestLimit,
+          reserved,
           postedAfter
         );
+      } catch (error: unknown) {
+        if (
+          error instanceof HirebaseQuotaExceededError
+        ) {
+          /*
+           * Provider exhaustion is authoritative.
+           * Mark the local quota exhausted first.
+           * Settlement then closes the reservation ledger
+           * without releasing any quota.
+           */
+          await markHirebaseQuotaExhausted(
+            periodStart
+          );
 
-      const jobs = Array.isArray(
-        data.jobs
-      )
+          await settleHirebaseQuota(
+            reservation.reservationId,
+            periodStart,
+            reserved,
+            reserved
+          );
+
+          providerQuotaExhausted = true;
+          quotaStopped = true;
+          break;
+        }
+
+        /*
+         * For an uncertain provider failure, retain the
+         * reservation conservatively. Do not release quota
+         * that the provider may have consumed.
+         */
+        throw error;
+      }
+
+      const jobs = Array.isArray(data.jobs)
         ? data.jobs
         : [];
 
+      /*
+       * Never accept a provider response larger than the
+       * quota reserved for this request.
+       */
+      if (jobs.length > reserved) {
+        await markHirebaseQuotaExhausted(
+          periodStart
+        );
+
+        await settleHirebaseQuota(
+          reservation.reservationId,
+          periodStart,
+          reserved,
+          reserved
+        );
+
+        throw new Error(
+          "Hirebase devolvió más empleos que la cuota reservada."
+        );
+      }
+
+      /*
+       * Settle immediately after receiving the provider response.
+       * Invalid records still count toward provider usage.
+       */
+      await settleHirebaseQuota(
+        reservation.reservationId,
+        periodStart,
+        reserved,
+        jobs.length
+      );
+
       totalCount =
-        data.total_count ??
-        totalCount;
+        data.total_count ?? totalCount;
 
       if (jobs.length === 0) {
         syncCompleted = true;
@@ -584,183 +709,92 @@ export async function fetchHirebaseJobs() {
 
       fetched += jobs.length;
 
-      const formattedJobs =
-        jobs
-          .filter(
-            (job) =>
-              job._id &&
-              job.job_title &&
-              job.application_link
-          )
-          .map((job) =>
-            formatJob(job, nowIso)
-          );
+      const formattedJobs = jobs
+        .filter(
+          (job) =>
+            job._id &&
+            job.job_title &&
+            job.application_link
+        )
+        .map((job) => formatJob(job, nowIso));
 
-      const pageCheckpoint =
-        getSafeCheckpoint(
-          formattedJobs
-        );
+      const pageCheckpoint = getSafeCheckpoint(
+        formattedJobs
+      );
 
       if (
         pageCheckpoint &&
         (!latestPostedAt ||
-          new Date(
-            pageCheckpoint
-          ).getTime() >
-            new Date(
-              latestPostedAt
-            ).getTime())
+          new Date(pageCheckpoint).getTime() >
+            new Date(latestPostedAt).getTime())
       ) {
-        latestPostedAt =
-          pageCheckpoint;
+        latestPostedAt = pageCheckpoint;
       }
 
-      stored +=
-        await persistHirebaseJobs(
-          formattedJobs,
-          nowIso
-        );
+      stored += await persistHirebaseJobs(
+        formattedJobs,
+        nowIso
+      );
+
+      if (jobs.length < reserved) {
+        syncCompleted = true;
+        break;
+      }
 
       if (
-  jobs.length < requestLimit
-) {
-  syncCompleted = true;
-  break;
-}
-
-if (
-  totalCount > 0 &&
-  fetched >= totalCount
-) {
-  syncCompleted = true;
-  break;
-}
-
-if (
-  fetched >=
-  maxResultsThisSync
-) {
-  break;
-}
+        totalCount > 0 &&
+        fetched >= totalCount
+      ) {
+        syncCompleted = true;
+        break;
+      }
 
       page += 1;
     }
   } catch (error: unknown) {
-    if (
-      error instanceof
-      HirebaseQuotaExceededError
-    ) {
-      /*
-       * Hirebase has explicitly confirmed that the plan quota
-       * is exhausted. Persist the known monthly limit so future
-       * executions stop before calling the API again.
-       *
-       * No checkpoint is advanced because this sync did not
-       * complete successfully.
-       */
-      await updateSyncState(
-        state.id,
-        {
-          jobs_consumed:
-            MONTHLY_QUOTA,
-        }
-      );
-
-      return {
-        fetched,
-        stored,
-        total_count:
-          totalCount || fetched,
-        pages: page,
-        max_pages:
-          MAX_PAGES_PER_SYNC,
-        quota: {
-          monthly_limit:
-            MONTHLY_QUOTA,
-          consumed:
-            MONTHLY_QUOTA,
-          remaining: 0,
-        },
-        incremental: {
-          checkpoint:
-            state.last_posted_at,
-          applied: Boolean(
-            postedAfter
-          ),
-          completed: false,
-        },
-        message:
-          "Cuota mensual Hirebase agotada.",
-      };
-    }
-
     throw error;
   }
 
-  const newConsumed =
-    state.jobs_consumed +
-    fetched;
-
-  if (
-    newConsumed >
-    MONTHLY_QUOTA
-  ) {
-    throw new Error(
-      "La sincronización Hirebase excedería la cuota mensual."
-    );
-  }
-
   if (syncCompleted) {
-    await updateSyncState(
-      state.id,
-      {
-        jobs_consumed:
-          newConsumed,
-        last_posted_at:
-          latestPostedAt ??
-          state.last_posted_at,
-        last_successful_sync_at:
-          nowIso,
-      }
-    );
-  } else {
-    await updateSyncState(
-      state.id,
-      {
-        jobs_consumed:
-          newConsumed,
-      }
-    );
+    await updateSyncState(state.id, {
+      last_posted_at:
+        latestPostedAt ?? state.last_posted_at,
+      last_successful_sync_at: nowIso,
+    });
   }
+
+  const consumed = await getCurrentQuotaUsage();
+  const remaining = Math.max(
+    MONTHLY_QUOTA - consumed,
+    0
+  );
 
   return {
     fetched,
     stored,
-    total_count:
-      totalCount || fetched,
+    total_count: totalCount || fetched,
     pages: page,
-    max_pages:
-      MAX_PAGES_PER_SYNC,
+    max_pages: MAX_PAGES_PER_SYNC,
     quota: {
-      monthly_limit:
-        MONTHLY_QUOTA,
-      consumed:
-        newConsumed,
-      remaining:
-        MONTHLY_QUOTA -
-        newConsumed,
+      monthly_limit: MONTHLY_QUOTA,
+      consumed,
+      remaining,
+      provider_confirmed_exhaustion:
+        providerQuotaExhausted,
     },
     incremental: {
-      checkpoint:
-        syncCompleted
-          ? latestPostedAt ??
-            state.last_posted_at
-          : state.last_posted_at,
-      applied: Boolean(
-        postedAfter
-      ),
-      completed:
-        syncCompleted,
+      checkpoint: syncCompleted
+        ? latestPostedAt ?? state.last_posted_at
+        : state.last_posted_at,
+      applied: Boolean(postedAfter),
+      completed: syncCompleted,
     },
+    ...(quotaStopped
+      ? {
+          message: providerQuotaExhausted
+            ? "Hirebase confirmó que la cuota del proveedor está agotada."
+            : "Se alcanzó el saldo disponible de la cuota local de sincronización.",
+        }
+      : {}),
   };
 }
